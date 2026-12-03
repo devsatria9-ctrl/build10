@@ -1,0 +1,204 @@
+name: Web to APK
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID from Bot'
+        required: true
+      userId:
+        description: 'User ID'
+        required: true
+      payload:
+        description: 'Payload JSON (mode=url, url, appName, iconUrl)'
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.0'
+          channel: 'stable'
+
+      - name: Read payload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -e
+          printf '%s' "$PAYLOAD" > payload.json
+          WEB_URL=$(jq -r '.url // empty' payload.json)
+          APP_NAME=$(jq -r '.appName // "Web App"' payload.json)
+          ICON_URL=$(jq -r '.iconUrl // empty' payload.json)
+          if [ -z "$WEB_URL" ]; then
+            echo "::error::URL web kosong di payload"
+            cat payload.json
+            exit 1
+          fi
+          echo "WEB_URL=$WEB_URL" >> "$GITHUB_ENV"
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "ICON_URL=$ICON_URL" >> "$GITHUB_ENV"
+          echo "URL: $WEB_URL | Nama: $APP_NAME"
+
+      - name: Download icon
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p icon-src
+          if [ -z "$ICON_URL" ]; then
+            echo "Tidak ada icon, pakai icon default"
+            exit 0
+          fi
+          if [[ "$ICON_URL" == *"api.github.com"* ]]; then
+            curl -fL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o icon-src/icon.bin "$ICON_URL"
+          else
+            curl -fL -o icon-src/icon.bin "$ICON_URL"
+          fi
+          convert icon-src/icon.bin -background white -alpha remove \
+            -resize 1024x1024 -gravity center -extent 1024x1024 icon-src/icon.png
+
+      - name: Create WebView project
+        run: |
+          set -e
+          flutter create --platforms=android --org com.web2apk --project-name web2apk_app app_web
+          cd app_web
+          flutter pub add webview_flutter
+          flutter pub add --dev flutter_launcher_icons
+
+      - name: Write app code
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json, os, html, re
+          url = os.environ.get('WEB_URL', '')
+          name = os.environ.get('APP_NAME', 'Web App')
+          dart = '''import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const String kWebUrl = __URL__;
+          const String kAppName = __NAME__;
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const WebApp());
+          }
+
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: kAppName,
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blue),
+                home: const WebPage(),
+              );
+            }
+          }
+
+          class WebPage extends StatefulWidget {
+            const WebPage({super.key});
+
+            @override
+            State<WebPage> createState() => _WebPageState();
+          }
+
+          class _WebPageState extends State<WebPage> {
+            late final WebViewController _controller;
+            double _progress = 0;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setNavigationDelegate(NavigationDelegate(
+                  onProgress: (p) => setState(() => _progress = p / 100),
+                ))
+                ..loadRequest(Uri.parse(kWebUrl));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, result) async {
+                  if (didPop) return;
+                  if (await _controller.canGoBack()) {
+                    _controller.goBack();
+                  } else {
+                    SystemNavigator.pop();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                    child: Column(
+                      children: [
+                        if (_progress < 1) LinearProgressIndicator(value: _progress),
+                        Expanded(child: WebViewWidget(controller: _controller)),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          '''
+          dart = dart.replace('__URL__', json.dumps(url)).replace('__NAME__', json.dumps(name))
+          open('app_web/lib/main.dart', 'w', encoding='utf-8').write(dart)
+
+          mf = 'app_web/android/app/src/main/AndroidManifest.xml'
+          s = open(mf, encoding='utf-8').read()
+          s = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % html.escape(name, quote=True), s, count=1)
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          open(mf, 'w', encoding='utf-8').write(s)
+          print('app code + manifest ditulis')
+          PY
+
+      - name: Apply icon
+        working-directory: app_web
+        run: |
+          set -e
+          if [ ! -s ../icon-src/icon.png ]; then
+            echo "Icon tidak ada, lewati"
+            exit 0
+          fi
+          mkdir -p assets/icon
+          cp ../icon-src/icon.png assets/icon/icon.png
+          cat > flutter_launcher_icons.yaml <<'YAML'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon/icon.png"
+            adaptive_icon_background: "#FFFFFF"
+            adaptive_icon_foreground: "assets/icon/icon.png"
+          YAML
+          dart run flutter_launcher_icons
+
+      - name: Build APK
+        working-directory: app_web
+        run: |
+          set -e
+          flutter build apk --release
+          echo "APK_PATH=app_web/build/app/outputs/flutter-apk/app-release.apk" >> "$GITHUB_ENV"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.APK_PATH }}
