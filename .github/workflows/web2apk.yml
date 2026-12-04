@@ -28,7 +28,18 @@ jobs:
         with:
           flutter-version: '3.38.0'
           channel: 'stable'
+          cache: true
 
+      - name: Cache Gradle & Pub
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.pub-cache
+          key: ${{ runner.os }}-gradle-pub-${{ hashFiles('**/pubspec.lock', '**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-pub-
       - name: Read payload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -216,5 +227,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
+          retention-days: 1
           name: apk-${{ github.event.inputs.jobId }}
           path: ${{ env.APK_PATH }}
